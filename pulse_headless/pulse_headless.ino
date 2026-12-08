@@ -373,6 +373,7 @@ float fingerBlk[FINGER_R_BLOCKS][4];
 uint8_t fingerBlkN = 0, fingerBlkI = 0;
 uint16_t fingerAcN = 0;
 uint8_t fingerAcHits = 0;              // passing seconds in a row, while off
+uint8_t fingerBackHits = 0;            // the same, for a re-acquire after a short loss
 
 // A finger that lifts and comes straight back, or is pressed too hard for a
 // while, is the same wear. Within FINGER_KEEP_MS of losing it, one passing
@@ -385,8 +386,78 @@ uint8_t fingerAcHits = 0;              // passing seconds in a row, while off
 float fingerLevel = 0.0f;              // IR level while on, ~2 s average
 uint32_t fingerLostMs = 0;             // when contact was last lost; 0 = never had it
 
+// ---- top of the wrist -------------------------------------------------------
+// The wrist gives a pulse 30-100x weaker than a fingertip (1 s RMS ~5-15 at LED
+// 70 against 550-740), so it can never pass the rules above, and a weak pulse
+// is not evidence on its own: an empty sensor reads ~4.5. What the wrist has
+// that noise does not is a BEAT: one frequency that stands well above the
+// rest, a waveform that repeats one beat later, and a blood-like red/IR ratio
+// measured AT that frequency (the broadband ratio is dragged to ~1 by noise).
+// Judged every 2 s over the last 8 s (wristEval, below). Replayed 2026-12-08
+// on one wearer's top-of-wrist recordings (pulse matched a smartwatch, 69-77):
+// still at LED 70 on 52-90% of the time; moving, empty casing, and the wrist
+// at LED 30 never on. Two passing windows within WRIST_PAIR_MS turn it on;
+// none for that long, a big swing, the level falling or the IMU saying
+// "moving" turn it off.
+#define WRIST_DC_MIN   100000.0f       // IR level: a strapped wrist with the LED up reads ~200k
+// above this it is movement. 40 at first (wrist pulse 5-15); raised so a
+// fingertip through the casing (35-130) is taken by this check too instead of
+// waiting ~60 s for the fingertip rule's 5 clean seconds. Movement ran
+// 230-3500, and replayed at 150-600 moving/empty still never passed.
+#define WRIST_RMS_MAX  200.0f
+#define WRIST_PM_MIN   5.0f            // beat peak over the median of 40-180 bpm
+#define WRIST_AC_MIN   0.20f           // autocorrelation one beat later
+#define WRIST_R_MAX    0.90f           // red/IR ratio at the beat frequency
+#define WRIST_MOT_MAX  0.12f           // IMU motion 0..1 (same line as "moving")
+#define WRIST_PAIR_MS  16000
+volatile bool wristOn = false;
+uint32_t wristPassMs = 0;              // when the last window passed; 0 = never
+float wristLevel = 0.0f;               // IR level while on
+volatile float wristBpm = 0.0f, wristPm = 0.0f, wristAc = 0.0f, wristR = 0.0f, wristRms = 0.0f;
+volatile uint8_t wristLast = 0;        // last window: 1 passed, 0 not, 2 not judged yet
+uint16_t wrFill = 0;                   // samples in the window since the last filter restart
+bool lastWasWrist = false;             // the contact lost last was the wrist's, not a fingertip's
+// the rate of each passing window, for a median: one window's spectral peak
+// strays (seen live 52-78 against a watch's 69-77), the median of several does not
+#define WR_HR_N 32
+float wrHrBpm[WR_HR_N];
+uint32_t wrHrMs[WR_HR_N];
+uint8_t wrHrHead = 0;
+portMUX_TYPE wrHrMux = portMUX_INITIALIZER_UNLOCKED;
+float accMotion();                     // with the IMU, below
+
+// median rate of the passing windows in the last `spanMs`; NAN with fewer than `minN`
+float wristHrMedian(uint32_t spanMs, int minN, int *nOut) {
+  float v[WR_HR_N];
+  int n = 0;
+  uint32_t now = millis();
+  portENTER_CRITICAL(&wrHrMux);
+  for (int i = 0; i < WR_HR_N; i++)
+    if (wrHrMs[i] != 0 && now - wrHrMs[i] <= spanMs) v[n++] = wrHrBpm[i];
+  portEXIT_CRITICAL(&wrHrMux);
+  if (nOut) *nOut = n;
+  if (n < minN || n == 0) return NAN;
+  for (int a = 1; a < n; a++) {
+    float x = v[a];
+    int b = a - 1;
+    while (b >= 0 && v[b] > x) { v[b + 1] = v[b]; b--; }
+    v[b + 1] = x;
+  }
+  return (n % 2) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+}
+
 bool fingerDetected() {
-  return fingerPulse && irDcDisplay > FINGER_DC_MIN;
+  return (fingerPulse || wristOn) && irDcDisplay > FINGER_DC_MIN;
+}
+
+void wristDrop() {
+  if (!wristOn) return;
+  wristOn = false;
+  if (!fingerPulse) {                  // the same 30 s keep as a lifted finger
+    fingerLostMs = millis();
+    if (fingerLostMs == 0) fingerLostMs = 1;
+    lastWasWrist = true;               // ...but no one-second fingertip re-acquire
+  }
 }
 
 // What the finger check is doing, for the dashboards. A new finger waits
@@ -403,12 +474,20 @@ const char *fingerState(int *n, int *of, long *keep) {
   uint32_t now = millis();
   bool recent = fingerLostMs != 0 && now - fingerLostMs < FINGER_KEEP_MS;
   *keep = recent ? (long)((FINGER_KEEP_MS - (now - fingerLostMs) + 999) / 1000) : 0;
-  bool back = recent && fabsf((float)irDcDisplay - fingerLevel) < FINGER_DROP * fingerLevel;
-  *n = fingerAcHits;
-  *of = back ? 1 : FINGER_HOLD;
+  bool back = recent && !lastWasWrist &&
+              fabsf((float)irDcDisplay - fingerLevel) < FINGER_DROP * fingerLevel;
+  *n = back ? fingerBackHits : fingerAcHits;
+  *of = back ? 2 : FINGER_HOLD;
   if (fingerDetected()) {
     *keep = 0;
     return "on";
+  }
+  if (irDcDisplay > WRIST_DC_MIN && fingerAcRms <= FINGER_AC_ON) {
+    // too weak for a fingertip, bright enough for a wrist: the wrist check's
+    // turn. n/of = passing windows of the two it needs.
+    *n = (wristPassMs != 0 && now - wristPassMs < WRIST_PAIR_MS) ? 1 : 0;
+    *of = 2;
+    return accMotion() >= WRIST_MOT_MAX ? "unsteady" : "check";
   }
   if (irDcDisplay <= FINGER_DC_MIN) return "none";
   if (fingerAcRms <= FINGER_AC_ON) return "nopulse";
@@ -438,6 +517,7 @@ void fingerDrop() {
 // over from here.
 void fingerJump(float ir) {
   if (fingerPulse && fabsf(ir - fingerLevel) > FINGER_DROP * fingerLevel) fingerDrop();
+  if (wristOn && fabsf(ir - wristLevel) > FINGER_DROP * wristLevel) wristDrop();
   for (int k = 0; k < 4; k++) fingerSum[k] = 0.0f;
   fingerAcN = 0;
 }
@@ -559,15 +639,75 @@ void condReset();                      // defined with the conditioning, below
 void hrReset();                        // defined with the heart rate, below
 void hrPush(float v);                  // fed from the conditioner, below
 
+// LED drive (0-255, ~0.2 mA a step). 30 suits a fingertip; the top of the wrist
+// returns ~84k IR at 30 with no usable pulse in it, ~211k at 70 with one
+// (swept 2026-12-08: 30 / 50 / 70 / 90 -> 84k / 148k / 211k / saturated). So
+// ledAutoPoll() steers the IR level into LED_LO..LED_HI, and drops back to
+// LED_BASE when nothing is on the window. "L,<n>" over serial fixes it by
+// hand, "L,0" hands it back to auto. Not saved: a reboot is auto from 30.
+#define LED_BASE  30
+#define LED_MAX   120
+#define LED_LO    150000.0f
+#define LED_HI    235000.0f              // above: step down before the 262,143 ceiling
+#define LED_AIM   200000.0f
+uint8_t ledBright = LED_BASE;
+bool ledAuto = true;
+uint32_t ledPollMs = 0, ledChangeMs = 0;
+uint8_t ledOutN = 0;                     // seconds in a row outside the band
+
 void sensorConfigure() {
   particleSensor.setup(
-    /* ledBrightness */ 30,
+    /* ledBrightness */ ledBright,
     /* sampleAverage */ SENSOR_AVERAGE,
     /* ledMode       */ 2,
     /* sampleRate    */ SENSOR_SAMPLE_RATE,
     /* pulseWidth    */ 411,
     /* adcRange      */ 4096
   );
+}
+
+void ledSet(int v) {
+  if (v < 5) v = 5;
+  if (v > LED_MAX && ledAuto) v = LED_MAX;
+  if (v > 255) v = 255;
+  ledBright = (uint8_t)v;
+  particleSensor.setPulseAmplitudeRed(ledBright);
+  particleSensor.setPulseAmplitudeIR(ledBright);
+  ledChangeMs = millis();
+  ledOutN = 0;
+}
+
+// Once a second. The level step a change makes restarts the conditioner
+// (COND_JUMP) like a finger landing, so it waits 2 s after each change and
+// needs 3 s out of band before the next; while in contact the band widens
+// (120k) so a settled wrist is not knocked off for a small drift.
+void ledAutoPoll() {
+  uint32_t now = millis();
+  if (!ledAuto || now - ledPollMs < 1000) return;
+  ledPollMs = now;
+  if (now - ledChangeMs < 2000) return;
+  float lvl = (float)irDcDisplay;
+  if (lvl > LED_HI) {                      // near the ceiling: at once
+    float k = lvl >= 262000.0f ? 0.7f : LED_AIM / lvl;
+    int v = (int)(ledBright * k);
+    if (v >= ledBright) v = ledBright - 1;
+    if (ledBright > 5) ledSet(v);
+    return;
+  }
+  if (lvl < FINGER_DC_MIN) {               // nothing on the window
+    if (ledBright != LED_BASE && ++ledOutN >= 3) ledSet(LED_BASE);
+    return;
+  }
+  float lo = fingerDetected() ? 120000.0f : LED_LO;
+  if (lvl < lo && ledBright < LED_MAX) {
+    if (++ledOutN >= 3) {
+      int v = (int)(ledBright * LED_AIM / lvl + 0.5f);
+      if (v < ledBright + 2) v = ledBright + 2;
+      ledSet(v);
+    }
+    return;
+  }
+  ledOutN = 0;
 }
 
 // Bring a wedged sensor back. WiFi transmit bursts pull 250-350 mA, and on a
@@ -644,8 +784,8 @@ void streamVitals() {
 #if STREAM_ENABLED
   char line[64];
   int n = snprintf(line, sizeof(line), "V,%lu,%ld,%d,%ld,%d\n",
-                   (unsigned long)millis(), (long)bpmLive, (int)bpmValid,
-                   (long)spo2, (int)validSpo2);
+                   (unsigned long)millis(), (long)bpmLive, (int)(bpmValid && fingerDetected()),
+                   (long)spo2, (int)(validSpo2 && fingerDetected()));
   Serial.write((const uint8_t *)line, n);
 #else
   Serial.print("Heart rate: ");
@@ -777,6 +917,19 @@ volatile float bdLevel = -1.0f;              // 0..1, or -1 while there is none
 volatile float bdScore = 0.0f;               // what the scale reads: HR in bpm, or with
                                              // motion 1/2 HR + HR above motion, same scale
 volatile int8_t bdMode = 0;                  // 0 heart rate, 1 heart rate vs motion
+
+// On the wrist the detector does not wait for a 60 s window: in 20 min of
+// busy desk use (2026-12-08) contact came in 5-15 s pieces, 9% of the time,
+// and no window ever filled. Instead every passing wrist window (a clear, still
+// beat; see wristEval) puts the median rate of the last 20 s on its own live
+// scale -- heart rate up against this wearer's recent still beats, the board's
+// HR rule. Between pieces the last level is held, up to WRIST_HOLD_MS, and
+// says how old it is. Its own scale, so a fingertip in between does not reset it.
+#define WRIST_HOLD_MS 300000
+BdScale wrS;
+uint32_t wrSeenMs = 0;                       // the passing window last scored
+uint32_t wrScoredMs = 0;                     // when it was scored
+volatile bool bdWristMode = false;           // the verdict is the wrist's
 // the accelerometer's last-minute features, worked out on the main loop once a
 // second (it owns the samples) and read by the detector task on core 0.
 // accFeatMs = 0: none fresh enough to judge by
@@ -873,6 +1026,53 @@ void bdTick() {
     aeFlag = 0;
   }
   char why[72];
+  // the wrist: on it now, or read recently and still strapped on
+  uint32_t nowMs = millis();
+  bool strapped = irDcDisplay > WRIST_DC_MIN;
+  if (!fingerPulse && (wristOn ||
+      (strapped && wrScoredMs != 0 && nowMs - wrScoredMs < WRIST_HOLD_MS))) {
+    bdWristMode = true;
+    uint32_t pass = wristPassMs;
+    if (wristOn && pass != 0 && pass != wrSeenMs) {
+      wrSeenMs = pass;
+      float hr = wristHrMedian(20000, 1, NULL);
+      if (!isnan(hr)) {
+        bd_scale_apply(&wrS, hr, hostSens, bdW.dbuf);
+        bdScore = hr;
+        wrScoredMs = nowMs;
+      }
+    }
+    if (wrS.has_level) {
+      bdLevel = wrS.level;
+      bdFlag = wrS.flag ? 1 : 0;
+      if (wristOn) {
+        bdStateId = BD_ST_OK;
+        whySet(bdWhy, "");
+      } else {
+        bdStateId = BD_ST_HOLD;                // the last reading, said how old
+        snprintf(why, sizeof(why), "last read %lu s ago — keep your wrist still to update",
+                 (unsigned long)((nowMs - wrScoredMs) / 1000));
+        whySet(bdWhy, why);
+      }
+    } else {                                   // learning this wearer's still beats
+      bdLevel = -1.0f;
+      bdFlag = 0;
+      bdWait = BD_NORM_MIN - wrS.nrec;
+      bdStateId = BD_ST_WARM;
+      snprintf(why, sizeof(why), "learning your calm — %d of %d clear wrist beats",
+               wrS.nrec, BD_NORM_MIN);
+      whySet(bdWhy, why);
+    }
+    bdMs = millis() - t0;
+    bdTickMs = millis();
+    return;
+  }
+  if (bdWristMode) {                           // left the wrist: its verdict goes
+    bdWristMode = false;
+    bd_scale_lost(&wrS);                       // reference kept, level and flag not
+    bdLevel = -1.0f;
+    bdFlag = 0;
+  }
   if (!fingerDetected()) {
     bdStateId = BD_ST_IDLE;
     whySet(bdWhy, "");                       // the finger check speaks for itself
@@ -920,8 +1120,21 @@ void bdTick() {
   float f[BD_NF];
   bd_features(&bdW, bdW.win, f);
   float sc = bd_score(f);
+  {
+    // the beat check's passing windows of the same minute, when there are
+    // enough, are the heart rate: the window's peak picker counts noise as
+    // beats on the wrist, and on a fingertip through the casing (pulse 35-130,
+    // seen 2026-12-08) it read 61-91 a few seconds apart
+    int nb = 0;
+    float m = wristHrMedian(60000, 3, &nb);
+    if (!isnan(m)) sc = m;
+    else if (wristOn && !fingerPulse) sc = NAN;
+    f[0] = sc;
+  }
   if (isnan(sc)) {                           // too few pulses to read a rate
-    whySet(bdWhy, "too few beats in the window to read a heart rate");
+    whySet(bdWhy, (wristOn && !fingerPulse)
+                  ? "too few clear wrist beats in the last minute — keep still"
+                  : "too few beats in the window to read a heart rate");
     bdHolds = bdHolds + 1;
     bdStateId = BD_ST_HOLD;                  // hold, as for movement
     bdMs = millis() - t0;
@@ -1021,6 +1234,7 @@ void bdBegin() {
                                              // reference must not issue verdicts
   bd_scale_reset(&bdS);
   bd_scale_reset(&aeS);
+  bd_scale_reset(&wrS);
   bdReady = true;
   bdStateId = BD_ST_IDLE;
   // core 0, priority 1: below WiFi and AsyncTCP, away from the sample loop
@@ -1476,6 +1690,7 @@ void condPrime(float dc, float redDc) {
   condPrimeZ(condZr, redDc);
   condLvl = dc;
   condPrimed = true;
+  wrFill = 0;                          // the wrist check's window starts over too
 }
 
 float condFilter(float z[][2], float x) {
@@ -1543,17 +1758,29 @@ void fingerFeed(float yIr, float yRed, float ir, float red) {
   fingerAcRms = rms;
   fingerRatio = r;
 
+  // the IMU, as for the wrist: a moving board's light swings are not a pulse.
+  // Seen live 2026-12-08 with the board strapped on: the IR level hardly moves
+  // on a strap, so after one loss every single noisy second at that level
+  // passed the one-second re-acquire below and contact flapped on and off
+  // every few seconds while the IMU read 0.2-0.47.
+  bool moving = accMotion() >= WRIST_MOT_MAX;   // -1 without an IMU: no say
   if (fingerPulse) {
-    if (rms < FINGER_AC_OFF || r > FINGER_R_OFF) fingerDrop();
+    if (rms < FINGER_AC_OFF || r > FINGER_R_OFF || moving) fingerDrop();
     return;
   }
-  bool back = fingerLostMs != 0 && millis() - fingerLostMs < FINGER_KEEP_MS &&
+  // (not after a wrist: seen live, one noisy wrist second passed the fingertip
+  // line and handed the heart rate to the fingertip peak picker, 41 bpm)
+  bool back = !lastWasWrist && fingerLostMs != 0 && millis() - fingerLostMs < FINGER_KEEP_MS &&
               fabsf(level - fingerLevel) < FINGER_DROP * fingerLevel;
-  if (back && rms > FINGER_AC_ON && r1 < FINGER_R_ON) {
+  // two passing seconds in a row, not one, and still
+  fingerBackHits = (back && !moving && rms > FINGER_AC_ON && r1 < FINGER_R_ON)
+                 ? fingerBackHits + 1 : 0;
+  if (fingerBackHits >= 2) {
+    fingerBackHits = 0;
     fingerAcquire(level);
     return;
   }
-  bool blood = (rms > FINGER_AC_ON && r < FINGER_R_ON);
+  bool blood = (rms > FINGER_AC_ON && r < FINGER_R_ON && !moving);
   fingerAcHits = blood ? fingerAcHits + 1 : 0;
   if (fingerAcHits >= FINGER_HOLD) {
     fingerAcquire(level);
@@ -1566,6 +1793,7 @@ void fingerFeed(float yIr, float yRed, float ir, float red) {
 
 void fingerAcquire(float level) {
   fingerPulse = true;
+  lastWasWrist = false;
   fingerAcHits = 0;
   fingerLevel = level;
   fingerBlkN = 1;                     // the ratio restarts from this second
@@ -1612,6 +1840,7 @@ void condFeed(uint32_t tMs, uint32_t ir, uint32_t red) {
     float yr = condFilter(condZr, interpR);
     condPush(y);
     fingerFeed(y, yr, interp, interpR);   // is there a blood pulse in it at all?
+    wristPush(y, yr, interp, interpR);    // or a weak but steady wrist beat?
     hrPush(y);                        // the HR algorithm runs on the same signal
     bdFeed(y);                        // and so does the on-device detector
     condTGrid += step;
@@ -1691,7 +1920,186 @@ void hrFiltFilt(float *x, int n) {
   }
 }
 
+// ---- the wrist check (see WRIST_* above) -----------------------------------
+// Every 2 s: the last 10 s of the conditioned IR and red, filtered again
+// forward and back (the causal filter alone leaves enough slow drift to bury a
+// wrist beat), the first 2 s dropped as the backward pass's run-in, and the
+// remaining 8 s judged. Spectrum by Goertzel on a Hann window, 40-180 bpm on a
+// 1/32 Hz grid, as replayed in Python on the recordings. Buffers in PSRAM.
+#define WR_W    (8 * COND_FS)
+#define WR_PRE  (2 * COND_FS)
+#define WR_N    (WR_W + WR_PRE)
+#define WR_HOP  (2 * COND_FS)
+#define WR_NF   73                     // 0.75 .. 3.0 Hz in 1/32 Hz steps
+static float *wrY = NULL, *wrYr = NULL, *wrIr = NULL, *wrRed = NULL;
+static float *wrA = NULL, *wrB = NULL, *wrHan = NULL;
+static uint16_t wrHead = 0, wrHop = 0;
+static bool wrNoMem = false;
+
+static bool wristAlloc() {
+  if (wrY) return true;
+  if (wrNoMem) return false;
+  size_t n = WR_N * sizeof(float);
+  wrY   = (float *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+  wrYr  = (float *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+  wrIr  = (float *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+  wrRed = (float *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+  wrA   = (float *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+  wrB   = (float *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+  wrHan = (float *)heap_caps_malloc(WR_W * sizeof(float), MALLOC_CAP_SPIRAM);
+  if (!wrY || !wrYr || !wrIr || !wrRed || !wrA || !wrB || !wrHan) {
+    wrNoMem = true;                    // never on the wrist, fingertip unaffected
+    wrY = NULL;
+    return false;
+  }
+  for (int i = 0; i < WR_W; i++)       // numpy.hanning
+    wrHan[i] = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * i / (WR_W - 1));
+  return true;
+}
+
+// |sum x[n] e^{-j w n}|^2 over the Hann-windowed 8 s, at f Hz
+static float wrPower(const float *x, float f) {
+  float coeff = 2.0f * cosf(2.0f * (float)M_PI * f / COND_FS);
+  float s1 = 0.0f, s2 = 0.0f;
+  for (int i = 0; i < WR_W; i++) {
+    float s0 = x[i] * wrHan[i] + coeff * s1 - s2;
+    s2 = s1;
+    s1 = s0;
+  }
+  return s1 * s1 + s2 * s2 - coeff * s1 * s2;
+}
+
+void wristEval() {
+  for (int i = 0; i < WR_N; i++) {      // unroll, oldest first (the ring is full)
+    int k = (wrHead + i) % WR_N;
+    wrA[i] = wrY[k];
+    wrB[i] = wrYr[k];
+  }
+  hrFiltFilt(wrA, WR_N);
+  hrFiltFilt(wrB, WR_N);
+  float *a = wrA + WR_PRE, *b = wrB + WR_PRE;
+  double irm = 0, redm = 0, am = 0, bm = 0;
+  for (int i = 0; i < WR_W; i++) {
+    int k = (wrHead + WR_PRE + i) % WR_N;
+    irm += wrIr[k];
+    redm += wrRed[k];
+    am += a[i];
+    bm += b[i];
+  }
+  irm /= WR_W; redm /= WR_W; am /= WR_W; bm /= WR_W;
+  float r0 = 0.0f;
+  for (int i = 0; i < WR_W; i++) {
+    a[i] -= (float)am;
+    b[i] -= (float)bm;
+    r0 += a[i] * a[i];
+  }
+  float rms = sqrtf(r0 / WR_W);
+
+  float pi[WR_NF], pr[WR_NF], srt[WR_NF];
+  int j = 0;
+  for (int k = 0; k < WR_NF; k++) {
+    float f = 0.75f + k / 32.0f;
+    pi[k] = wrPower(a, f);
+    pr[k] = wrPower(b, f);
+    srt[k] = pi[k];
+    if (pi[k] > pi[j]) j = k;
+  }
+  for (int x = 1; x < WR_NF; x++) {     // median: insertion sort of 73
+    float v = srt[x];
+    int y = x - 1;
+    while (y >= 0 && srt[y] > v) { srt[y + 1] = srt[y]; y--; }
+    srt[y + 1] = v;
+  }
+  float med = srt[WR_NF / 2];
+  float pm = med > 0.0f ? pi[j] / med : 0.0f;
+  float fp = 0.75f + j / 32.0f;
+
+  // one beat later, give or take 3 samples
+  int lag = (int)(COND_FS / fp + 0.5f);
+  float acb = -1.0f;
+  if (r0 > 0.0f) {
+    for (int L = (lag - 3 < 1 ? 1 : lag - 3); L <= lag + 3 && L < WR_W; L++) {
+      float s = 0.0f;
+      for (int i = 0; i + L < WR_W; i++) s += a[i] * a[i + L];
+      if (s / r0 > acb) acb = s / r0;
+    }
+  }
+
+  // red/IR ratio within +-3 bins of the beat
+  int lo = j - 3 < 0 ? 0 : j - 3, hi = j + 4 > WR_NF ? WR_NF : j + 4;
+  float si = 0.0f, sr = 0.0f;
+  for (int k = lo; k < hi; k++) { si += pi[k]; sr += pr[k]; }
+  float R = (si > 0.0f && irm > 0 && redm > 0)
+          ? (sqrtf(sr) / (float)redm) / (sqrtf(si) / (float)irm) : 9.99f;
+
+  // the beat's rate, refined between bins (parabola on the peak)
+  float bpm = fp * 60.0f;
+  if (j > 0 && j < WR_NF - 1) {
+    float d = pi[j - 1] - 2.0f * pi[j] + pi[j + 1];
+    if (d < 0.0f) bpm = (fp + 0.5f * (pi[j - 1] - pi[j + 1]) / d / 32.0f) * 60.0f;
+  }
+
+  float mot = accMotion();               // -1 without an IMU: no say
+  bool still = mot < WRIST_MOT_MAX;
+  bool pass = irm > WRIST_DC_MIN && rms < WRIST_RMS_MAX && pm > WRIST_PM_MIN &&
+              acb > WRIST_AC_MIN && R < WRIST_R_MAX && still;
+  wristRms = rms; wristPm = pm; wristAc = acb; wristR = R;
+  wristLast = pass ? 1 : 0;
+
+  uint32_t now = millis();
+  if (wristOn && (rms >= WRIST_RMS_MAX || irm <= WRIST_DC_MIN || !still ||
+                  (!pass && now - wristPassMs > WRIST_PAIR_MS))) {
+    wristDrop();
+  }
+  if (pass) {
+    if (!wristOn && !fingerPulse && wristPassMs != 0 && now - wristPassMs <= WRIST_PAIR_MS) {
+      wristOn = true;
+    }
+    wristPassMs = now;
+    wristBpm = bpm;
+    portENTER_CRITICAL(&wrHrMux);
+    wrHrBpm[wrHrHead] = bpm;
+    wrHrMs[wrHrHead] = now ? now : 1;
+    wrHrHead = (wrHrHead + 1) % WR_HR_N;
+    portEXIT_CRITICAL(&wrHrMux);
+  }
+  if (wristOn) wristLevel = (float)irm;
+}
+
+// one conditioned sample (IR and red, filtered and raw) in
+void wristPush(float y, float yr, float ir, float red) {
+  if (!wristAlloc()) return;
+  wrY[wrHead] = y;
+  wrYr[wrHead] = yr;
+  wrIr[wrHead] = ir;
+  wrRed[wrHead] = red;
+  wrHead = (wrHead + 1) % WR_N;
+  if (wrFill < WR_N) wrFill++;
+  if (++wrHop < WR_HOP) return;
+  wrHop = 0;
+  if (wrFill < WR_N) {                  // filling after a restart
+    wristLast = 2;
+    return;
+  }
+  wristEval();
+}
+
 void hrCompute() {
+  // the beat check's own beats (spectral peaks of the passing windows), the
+  // median of the last 20 s while one is fresh, are the heart rate on the
+  // wrist and on a fingertip alike: they matched a smartwatch (69-77) where the
+  // peak picker below jumped 61-91 on a casing fingertip and read noise on a wrist
+  float m = wristHrMedian(20000, 2, NULL);
+  if (fingerDetected() && wristPassMs != 0 && millis() - wristPassMs < 10000 &&
+      !isnan(m) && m >= 40.0f) {
+    bpmLive = (int32_t)(m + 0.5f);
+    bpmValid = 1;
+    return;
+  }
+  if (wristOn && !fingerPulse) {           // the wrist without a fresh beat: none
+    bpmValid = 0;
+    return;
+  }
   if (hrN < HR_MIN_N) {
     bpmValid = 0;
     return;
@@ -1994,6 +2402,15 @@ void webBegin() {
                   " r=" + String(fingerRatio, 2) +
                   " finger=" + String(fingerDetected() ? 1 : 0) +
                   " fst=" + String(fingerStateNow()) +
+                  // the LED drive and the wrist check (see WRIST_*)
+                  " led=" + String(ledBright) + (ledAuto ? "a" : "m") +
+                  " wr=" + String(wristOn ? 1 : 0) +
+                  " wrl=" + String(wristLast) +
+                  " wrrms=" + String(wristRms, 1) +
+                  " wrpk=" + String(wristPm, 1) +
+                  " wrac=" + String(wristAc, 2) +
+                  " wrr=" + String(wristR, 2) +
+                  " wrbpm=" + String(wristBpm, 1) +
                   " bpm=" + String(bpmValid ? bpmLive : 0) +
                   // the accelerometer: answering?, samples so far, motion 0..1
                   " imu=" + String(bnoOk ? (millis() - bnoLastAccMs < 2000 ? "on" : "quiet") : "off") +
@@ -2018,7 +2435,7 @@ void webBegin() {
                   " dsc=" + String(bdScore, 3) +
                   " dlv=" + String(bdLevel < 0 ? -1 : (int)(bdLevel * 100.0f + 0.5f)) +
                   " dms=" + String(bdMs) +
-                  " dmode=" + String(bdMode ? "motion" : "hr") +
+                  " dmode=" + String(bdWristMode ? "wrist" : (bdMode ? "motion" : "hr")) +
                   " dhold=" + String(bdHolds) +
                   " ddrop=" + String(bdDropped) +
                   " self=" + String(bdReady ? "pass" : (strncmp(bdSelf, "off", 3) == 0 ? "off" : "fail")) +
@@ -2247,7 +2664,7 @@ void wsTick() {
            hostSubject[0] ? hostSubject : devId.c_str(),
            v.src, motStr, acc, (unsigned)btnPresses,
            BD_ST_NAME[bdStateId], ondLevel, (int)bdFlag, (double)bdScore,
-           (unsigned long)bdMs, bdMode ? "motion" : "hr",
+           (unsigned long)bdMs, bdWristMode ? "wrist" : (bdMode ? "motion" : "hr"),
            aeStateName(), aedS, aedM, aedL, (int)aeFlag, (unsigned long)aeMs, whyS, (int)hostCal,
            finger ? "true" : "false",
            (unsigned long)condDropped,
@@ -2689,11 +3106,31 @@ void pollHostSerial() {
       } else if (rxLen == 1 && rxLine[0] == '?') {
         // one-line status on request: anomaly.flash asks after an upload, since
         // the boot log is printed before the USB port is back
-        Serial.printf("# status det=%s ae=%s psram=%u ip=%s ble=%d | detector: %s | autoencoder: %s\n",
+        Serial.printf("# status det=%s ae=%s psram=%u ip=%s ble=%d led=%u ledauto=%d wrist=%d | detector: %s | autoencoder: %s\n",
                       bdReady ? "pass" : (strncmp(bdSelf, "off", 3) == 0 ? "off" : "fail"), aeStateName(),
                       (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                       WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "none",
-                      bleOk ? 1 : 0, bdSelf, aeSelf);
+                      bleOk ? 1 : 0, (unsigned)ledBright, ledAuto ? 1 : 0, wristOn ? 1 : 0, bdSelf, aeSelf);
+      } else if (rxLen == 2 && rxLine[0] == 'L' && rxLine[1] == '?') {
+        // the contact checks' working, for a live wrist test over USB
+        Serial.printf("# contact led=%u%s ir=%u ac=%.1f r=%.2f fst=%s | wrist=%d last=%u rms=%.1f peak=%.1f ac1=%.2f R=%.2f bpm=%.1f mot=%.3f\n",
+                      (unsigned)ledBright, ledAuto ? "a" : "m", (unsigned)irDcDisplay,
+                      fingerAcRms, fingerRatio, fingerStateNow(), wristOn ? 1 : 0, (unsigned)wristLast,
+                      wristRms, wristPm, wristAc, wristR, wristBpm, accMotion());
+      } else if (rxLen > 2 && rxLine[0] == 'L' && rxLine[1] == ',') {
+        // "L,<0-255>": LED drive, live. The IR level step restarts the
+        // conditioner by itself (COND_JUMP), like a finger being pressed.
+        int v = atoi(&rxLine[2]);
+        if (rxLine[2] == '0' && v == 0) {
+          ledAuto = true;
+          Serial.printf("# led=%u auto\n", (unsigned)ledBright);
+        } else if (v >= 1 && v <= 255) {
+          ledAuto = false;
+          ledSet(v);
+          Serial.printf("# led=%u manual\n", (unsigned)ledBright);
+        } else {
+          Serial.println("# usage: L,<1-255> (LED drive by hand) or L,0 (auto)");
+        }
       } else if (rxLen >= 2 && rxLine[0] == 'W' && rxLine[1] == '?') {
         wifiReport();
       } else if (rxLen >= 2 && rxLine[0] == 'W' && rxLine[1] == '!') {
@@ -2753,6 +3190,7 @@ void readInitialSamples() {
       pollHostSerial();
       s1Poll();
       statusLedPoll();
+      ledAutoPoll();
       autoSleepPoll();
       bnoPoll();
       accFeatPoll();
@@ -3098,6 +3536,7 @@ void loop() {
       pollHostSerial();
       s1Poll();
       statusLedPoll();
+      ledAutoPoll();
       autoSleepPoll();
       bnoPoll();
       accFeatPoll();
